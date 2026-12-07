@@ -64,7 +64,7 @@ function compareTickers() {
 }
 const provider = {
   async listSymbols() {
-    return LabSymbols.map((s) => ({ ticker: s.ticker, description: s.name, type: /crypto|bybit-(perp|spot|futures|inverse|mark|index)/.test(s.group) ? "crypto" : /forex/.test(s.group) ? "forex" : s.group === "arm-stock" ? "stock" : /index|indices/.test(s.group) ? "index" : "commodity" }));
+    return LabSymbols.map((s) => ({ ticker: s.ticker, description: s.name, type: /crypto/.test(s.group) ? "crypto" : /forex/.test(s.group) ? "forex" : s.group === "arm-stock" ? "stock" : /index|indices/.test(s.group) ? "index" : "commodity" }));
   },
   async getBars(ticker, timeframe, range = {}) {
     const tf = LabTF.fromAny(timeframe);
@@ -73,7 +73,7 @@ const provider = {
     // compared symbol gets at most the main chart's candle count + 500.
     const isCmp = compareTickers().has(String(ticker).replace(/^lab:/, ""));
     const want = isCmp ? Math.min(range.limit || 100000, Math.max(lastBars.length, 1000) + 500) : (range.limit || 1000);
-    // Feeds cap one reply (remote MT5 5000, Bybit/Binance 1000). Vela treats a short reply as "no older history exists",
+    // Feeds cap one reply (remote MT5 5000). Vela treats a short reply as "no older history exists",
     // so page backwards here until we have what Vela asked for, or the feed runs out (2026-11-13).
     let out = [], to = range.to;
     for (let page = 0; page < 40 && out.length < want; page++) {

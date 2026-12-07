@@ -90,7 +90,7 @@ def start_stream(fn, ws, src, symbol, tf):
 
 
 def http_bars(src, symbol, tf, n=None, err=None):
-    src = src or "binance"
+    src = src or "mt5"
     if err is None:
         _feed(src)["http_bars"] += n or 0
     else:

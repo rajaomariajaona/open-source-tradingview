@@ -98,9 +98,8 @@ window.LabFeed = (() => {
   return { history, live, stats };
 })();
 
-// Markets available without a login (Binance public feed). Forex and broker gold arrive with MT5.
-// The list comes from the server: every forex pair and commodity at your MT5 broker (when logged in),
-// plus crypto from Binance. Loaded synchronously so every page can build its menus at once.
+// Markets come from MT5 only. The list comes from the server: every symbol at your MT5 broker (local terminal)
+// and at the remote MT5 (VPS bridge). Loaded synchronously so every page can build its menus at once.
 window.LabSymbols = (() => {
   try {
     const x = new XMLHttpRequest(); x.open("GET", "/api/symbols", false); x.send();
@@ -109,11 +108,11 @@ window.LabSymbols = (() => {
     if (j.mt5 !== "ok" && j.mt5 !== "off") console.warn("Local MT5 unavailable:", j.mt5);
     return j.symbols;
   } catch (e) {
-    return [{ ticker: "BTCUSD", name: "Bitcoin", source: "binance", group: "crypto" }];
+    return [];
   }
 })();
-window.srcOf = (t) => { const s = LabSymbols.find((x) => x.ticker === t); return s ? s.source : "binance"; };
-window.LabDefaultSymbol = (LabSymbols.find((s) => s.source === "arm" && /_XAUUSD$/.test(s.ticker)) || LabSymbols.find((s) => s.ticker === "frxXAUUSD") || LabSymbols.find((s) => /^XAUUSD/.test(s.ticker) && s.source === "mt5") || LabSymbols.find((s) => s.ticker === "BTCUSD")).ticker;
+window.srcOf = (t) => { const s = LabSymbols.find((x) => x.ticker === t); return s ? s.source : "mt5"; };
+window.LabDefaultSymbol = (LabSymbols.find((s) => s.source === "arm" && /_XAUUSD$/.test(s.ticker)) || LabSymbols.find((s) => /^XAUUSD/.test(s.ticker) && s.source === "mt5") || LabSymbols[0] || { ticker: "XAUUSD" }).ticker;
 
 // TradeX: the shell opens a page as hub-frame with ?symbol=&tf=&embed=1, sends {cmd:"set"} to switch,
 // and the page reports user changes back with LabNotify (only when embedded).

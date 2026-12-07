@@ -188,12 +188,12 @@
 // TradeX: one shell over every broker, with the Vela chart engine.
 // Broker switch keeps the instrument (gold stays gold) and the timeframe.
 const TFS = [["M1", "1m"], ["M5", "5m"], ["M15", "15m"], ["M30", "30m"], ["H1", "1H"], ["H4", "4H"], ["D1", "D"]];
-const SHORT = { arm: "RMT", bybit: "BYB", deriv: "DER", mt5: "MT5", binance: "BIN" };
+const SHORT = { arm: "RMT", mt5: "MT5" };
 // The server may send a short name per broker (remote MT5 setting, plugin sources); else the table above.
 const shortOf = (b) => ((DATA && DATA.brokers || []).find((x) => x.id === b) || {}).short || SHORT[b] || b.slice(0, 3).toUpperCase();
 const $ = (id) => document.getElementById(id);
 let DATA = { brokers: [], instruments: [] }, BY_TICKER = new Map(), status = {};
-let st = { key: "XAUUSD", broker: "", ticker: "", tf: "M1" };   // first visit: gold on the first feed that has it (remote MT5, else Deriv)
+let st = { key: "XAUUSD", broker: "", ticker: "", tf: "M1" };   // first visit: gold on the first feed that has it (remote MT5, else local MT5)
 try { Object.assign(st, JSON.parse(localStorage.getItem("chartHub") || "{}")); } catch (_) {}
 delete st.engine;   // old saves may name a removed engine
 const save = () => { try { localStorage.setItem("chartHub", JSON.stringify(st)); } catch (_) {} };
@@ -203,8 +203,8 @@ async function init() {
   DATA = await (await fetch("/api/instruments")).json();
   DATA.instruments.forEach((i) => Object.entries(i.brokers).forEach(([b, opts]) => opts.forEach((o) => BY_TICKER.set(o.ticker, { key: i.key, broker: b }))));
   if (!inst(st.key) || !inst(st.key).brokers[st.broker]) {  // first visit, or saved market gone (feed off / delisted): gold on the first feed that has it
-    const g = inst("XAUUSD"), b = g && (g.brokers.arm ? "arm" : g.brokers.deriv ? "deriv" : Object.keys(g.brokers)[0]);
-    Object.assign(st, b ? { key: "XAUUSD", broker: b, ticker: g.brokers[b][0].ticker } : { key: "XAUUSD", broker: "deriv", ticker: "frxXAUUSD" });
+    const g = inst("XAUUSD"), b = g && (g.brokers.arm ? "arm" : g.brokers.mt5 ? "mt5" : Object.keys(g.brokers)[0]);
+    Object.assign(st, b ? { key: "XAUUSD", broker: b, ticker: g.brokers[b][0].ticker } : { key: "XAUUSD", broker: "mt5", ticker: "XAUUSD" });
   }
   TFS.forEach(([id, n]) => $("tfs").appendChild(btn(n, () => { st.tf = id; push(); }, id)));
   DATA.brokers.forEach((b) => { const x = btn("", () => chooseBroker(b.id), b.id); x.innerHTML = `<span class="dot"></span>${b.name}`; $("brokers").appendChild(x); });
