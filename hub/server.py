@@ -8,11 +8,10 @@ Sources:
   mt5      your broker through the MetaTrader 5 terminal on this PC (LOCAL_MT5=1, needs a logged-in account)
   arm      "Remote MT5": a terminal on your VPS through bridge/mt5_bridge.py and an SSH tunnel
            (REMOTE_MT5_SSH_HOST), tickers <REMOTE_MT5_PREFIX><name> (default RMT_)
-  binance, bybit, deriv  public feeds, no login; more sources are plugins in hub/feeds/
 Settings come from .env (see .env.example). Personal extras live in the git-ignored private/ folder
 (private/tradex_private.py), loaded only when present.
 
-Client -> server: {"source": "mt5"|"binance"|"deriv"|"arm"|"bybit", "symbol": "XAUUSD", "tf": "M1"}
+Client -> server: {"source": "mt5"|"arm", "symbol": "XAUUSD", "tf": "M1"}
 Server -> client: {"type": "history", "bars": [...]}, then {"type": "bar", "bar": {...}, "sent": epoch_ms}
                   {"type": "error", "msg": "..."}
 """
@@ -36,7 +35,6 @@ load_env(os.path.join(HERE, "..", ".env"))
 load_env(os.path.join(HERE, ".env"))
 import layouts_store
 import logbus, feedlog
-import feeds  # chart-source plugins (hub/feeds/)
 
 HTTP_PORT = int(os.environ.get("HUB_HTTP_PORT", "8770"))
 WS_PORT = int(os.environ.get("HUB_WS_PORT", "8765"))
@@ -63,21 +61,6 @@ if os.environ.get("TRADEX_PRIVATE", "1") != "0" and os.path.exists(os.path.join(
         print(f"private/ extension not loaded: {_e}", flush=True)
         PRIV = None
 TF_SEC = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800, "H1": 3600, "H4": 14400, "D1": 86400}
-BINANCE_TF = {"M1": "1m", "M5": "5m", "M15": "15m", "M30": "30m", "H1": "1h", "H4": "4h", "D1": "1d"}
-# 2026-11-23: Binance = spot (ticker BTCUSD -> BTCUSDT) AND USD-M futures (ticker BINF_<SYMBOL>, e.g. BINF_XAUUSDT =
-# real gold perpetual, BINF_TSLAUSDT, BINF_BTCUSDT). Old saved charts with Binance "XAUUSD" now open the gold perpetual
-# instead of the thin PAXG token (PAXGUSD stays available as its own market).
-BINANCE_SYM = {"XAUUSD": "BINF_XAUUSDT", "XAGUSD": "BINF_XAGUSDT"}
-BINANCE_SPOT_REST, BINANCE_FUT_REST = "https://api.binance.com/api/v3/klines", "https://fapi.binance.com/fapi/v1/klines"
-BINANCE_SPOT_WS, BINANCE_FUT_WS = "wss://data-stream.binance.vision/ws/", "wss://fstream.binance.com/market/ws/"
-
-def bsym_of(symbol):
-    """Ticker -> (Binance symbol, is_futures)."""
-    s = symbol.upper().split(":")[-1]
-    s = BINANCE_SYM.get(s, s)
-    if s.startswith("BINF_"):
-        return s[5:], True
-    return (s + "T" if s.endswith("USD") else s), False
 HISTORY = 1000
 
 # ---------------- MT5 ----------------
@@ -424,193 +407,6 @@ async def stream_arm(ws, symbol, tf):
             await ws.send(json.dumps({"type": "status", "msg": f"{REMOTE_LABEL} reconnecting: {e}"}))
             await asyncio.sleep(3)
 
-# ---------------- Binance (no login) ----------------
-async def stream_binance(ws, symbol, tf):
-    bsym, fut = bsym_of(symbol)
-    url = f"{BINANCE_FUT_REST if fut else BINANCE_SPOT_REST}?symbol={bsym}&interval={BINANCE_TF[tf]}&limit={HISTORY}"
-    try:
-        raw = await asyncio.to_thread(lambda: urllib.request.urlopen(url, timeout=15).read())
-    except Exception as e:
-        await ws.send(json.dumps({"type": "error", "msg": f"Binance history failed: {e}"}))
-        return
-    bars = [{"time": k[0] // 1000, "open": float(k[1]), "high": float(k[2]), "low": float(k[3]),
-             "close": float(k[4]), "volume": float(k[5])} for k in json.loads(raw)]
-    await ws.send(json.dumps({"type": "history", "bars": bars, "source": "binance", "symbol": bsym, "tf": tf}))
-    span = TF_SEC[tf]
-    cur = dict(bars[-1])
-    last_sent = 0.0
-    # Build the live candle from every trade (aggTrade), so updates are tick-level.
-    # Port 9443 is blocked on this network; the public market-data host on 443 works.
-    try:
-        # Futures: the plain /ws/ path times out on this network; /market/ws/ works (tested 2026-11-23).
-        feed = await websockets.connect(f"{BINANCE_FUT_WS if fut else BINANCE_SPOT_WS}{bsym.lower()}@aggTrade", open_timeout=10)
-    except Exception as e:
-        await ws.send(json.dumps({"type": "error", "msg": f"Live stream failed: {e}"}))
-        return
-    async with feed:
-        async for msg in feed:
-            t = json.loads(msg)
-            p, q, ts = float(t["p"]), float(t["q"]), t["T"] // 1000
-            start = ts - ts % span if tf != "D1" else ts - ts % 86400
-            if start > cur["time"]:
-                cur = {"time": start, "open": p, "high": p, "low": p, "close": p, "volume": q}
-            else:
-                cur["high"] = max(cur["high"], p); cur["low"] = min(cur["low"], p)
-                cur["close"] = p; cur["volume"] += q
-            now = time.time()
-            lag = record_tick("binance", symbol, t["T"])
-            if now - last_sent >= 0.05:  # at most 20 updates per second
-                last_sent = now
-                await ws.send(json.dumps({"type": "bar", "bar": cur, "sent": int(now * 1000), "trade_ms": t["T"], "lag_ms": lag}))
-
-# ---------------- Bybit (public market data, no login; laptop only, Bybit blocks the ARM's US IP) ----------------
-# Ticker format: BYBIT_<SYM> = USDT perpetual/futures (linear), BYBIT_S_<SYM> = spot, BYBIT_I_<SYM> = inverse.
-# Suffix .MARK / .INDEX = mark-price / index-price candles (linear and inverse only).
-BYBIT_REST = "https://api.bybit.com"
-BYBIT_WS = "wss://stream.bybit.com/v5/public/"
-BYBIT_TF = {"M1": "1", "M5": "5", "M15": "15", "M30": "30", "H1": "60", "H4": "240", "D1": "D"}
-BYBIT_METAL = ("XAU", "XAG", "XPT", "XPD", "PAXG")
-bybit_symbols_cache = []
-
-def bybit_parse(ticker):
-    """BYBIT_S_BTCUSDT.MARK -> ("spot", "BTCUSDT", "mark")."""
-    t = ticker[6:]
-    kind = "trade"
-    if t.endswith(".MARK"): t, kind = t[:-5], "mark"
-    elif t.endswith(".INDEX"): t, kind = t[:-6], "index"
-    cat = "linear"
-    if t.startswith("S_"): t, cat = t[2:], "spot"
-    elif t.startswith("I_"): t, cat = t[2:], "inverse"
-    return cat, t, kind
-
-def bybit_get(path):
-    d = json.loads(urllib.request.urlopen(BYBIT_REST + path, timeout=15).read())
-    if d.get("retCode"):
-        raise RuntimeError(f"Bybit: {d.get('retMsg')}")
-    return d["result"]
-
-def bybit_load_symbols():
-    """Every trading Bybit market, most traded first inside each group. Returns True on success."""
-    global bybit_symbols_cache
-    try:
-        out = []
-        for cat, prefix in (("linear", ""), ("spot", "S_"), ("inverse", "I_")):
-            rows, cur = [], ""
-            while True:
-                r = bybit_get(f"/v5/market/instruments-info?category={cat}&limit=1000" + (f"&cursor={cur}" if cur else ""))
-                rows += r["list"]; cur = r.get("nextPageCursor")
-                if not cur:
-                    break
-            turnover = {t["symbol"]: float(t.get("turnover24h") or 0) for t in bybit_get(f"/v5/market/tickers?category={cat}")["list"]}
-            for s in rows:
-                if s.get("status") != "Trading":
-                    continue
-                tick = (s.get("priceFilter") or {}).get("tickSize", "0.01").rstrip("0")
-                digits = len(tick.split(".")[1]) if "." in tick else 0
-                base, sym, ctype = s.get("baseCoin", ""), s["symbol"], s.get("contractType", "")
-                if base.upper().startswith(BYBIT_METAL) or base.upper() == "XAUT":
-                    group = "bybit-metal"
-                elif cat == "spot":
-                    group = "bybit-spot"
-                elif cat == "inverse":
-                    group = "bybit-inverse"
-                elif ctype == "LinearFutures":
-                    group = "bybit-futures"
-                else:
-                    group = "bybit-perp"
-                label = {"linear": "Perp" if ctype != "LinearFutures" else "Futures", "spot": "Spot", "inverse": "Inverse"}[cat]
-                row = {"ticker": f"BYBIT_{prefix}{sym}", "name": f"Bybit {label} - {base}/{s.get('quoteCoin', '')}",
-                       "source": "bybit", "group": group, "digits": digits, "_t": turnover.get(sym, 0)}
-                out.append(row)
-                if cat != "spot":
-                    for kind, g in (("MARK", "bybit-mark"), ("INDEX", "bybit-index")):
-                        out.append({**row, "ticker": f"{row['ticker']}.{kind}", "name": f"{row['name']} ({kind.lower()} price)", "group": g})
-        order = ["bybit-metal", "bybit-perp", "bybit-spot", "bybit-futures", "bybit-inverse", "bybit-mark", "bybit-index"]
-        out.sort(key=lambda x: (order.index(x["group"]), -x["_t"]))
-        for x in out:
-            x.pop("_t")
-        bybit_symbols_cache = out
-        print(f"Bybit: {len(out)} charts loaded", flush=True)
-        return True
-    except Exception as e:
-        print("Bybit symbols failed:", e, flush=True)
-        return False
-
-def bybit_symbols_loop():
-    while True:
-        time.sleep(3600 if bybit_load_symbols() else 60)
-
-def bybit_history(symbol, tf, limit=HISTORY, to_ms=None):
-    cat, sym, kind = bybit_parse(symbol)
-    ep = {"trade": "kline", "mark": "mark-price-kline", "index": "index-price-kline"}[kind]
-    path = f"/v5/market/{ep}?category={cat}&symbol={sym}&interval={BYBIT_TF[tf]}&limit={min(int(limit), 1000)}"
-    if to_ms:
-        path += f"&end={int(to_ms)}"
-    rows = bybit_get(path)["list"]
-    return [{"time": int(k[0]) // 1000, "open": float(k[1]), "high": float(k[2]), "low": float(k[3]), "close": float(k[4]),
-             "volume": float(k[5]) if len(k) > 5 else 0.0} for k in reversed(rows)]
-
-async def stream_bybit(ws, symbol, tf):
-    cat, sym, kind = bybit_parse(symbol)
-    try:
-        bars = await asyncio.to_thread(bybit_history, symbol, tf)
-    except Exception as e:
-        await ws.send(json.dumps({"type": "error", "msg": f"Bybit history failed: {e}"})); return
-    await ws.send(json.dumps({"type": "history", "bars": bars, "source": "bybit", "symbol": symbol, "tf": tf}))
-    if not bars:
-        return
-    span = TF_SEC[tf]
-    cur = dict(bars[-1])
-    topic = f"publicTrade.{sym}" if kind == "trade" else f"tickers.{sym}"
-    field = {"mark": "markPrice", "index": "indexPrice"}.get(kind)
-    last_sent = 0.0
-
-    def apply(p, q, ts_ms):
-        nonlocal cur
-        ts = ts_ms // 1000
-        start = ts - ts % span
-        if start > cur["time"]:
-            cur = {"time": start, "open": p, "high": p, "low": p, "close": p, "volume": q}
-        elif start == cur["time"]:
-            cur["high"] = max(cur["high"], p); cur["low"] = min(cur["low"], p)
-            cur["close"] = p; cur["volume"] += q
-
-    while True:
-        try:
-            async with websockets.connect(BYBIT_WS + cat, open_timeout=25, ping_interval=None) as feed:
-                await feed.send(json.dumps({"op": "subscribe", "args": [topic]}))
-                next_ping = time.time() + 20
-                while True:
-                    try:
-                        msg = json.loads(await asyncio.wait_for(feed.recv(), timeout=max(0.1, next_ping - time.time())))
-                    except asyncio.TimeoutError:
-                        await feed.send(json.dumps({"op": "ping"})); next_ping = time.time() + 20
-                        continue
-                    if msg.get("topic") != topic:
-                        continue
-                    if kind == "trade":
-                        for t in msg["data"]:
-                            apply(float(t["p"]), float(t["v"]), int(t["T"]))
-                        src_ms = int(msg["data"][-1]["T"])
-                    else:
-                        v = msg["data"].get(field)
-                        if not v:
-                            continue
-                        src_ms = int(msg["ts"])
-                        apply(float(v), 0.0, src_ms)
-                    lag = record_tick("bybit", symbol, src_ms)
-                    now = time.time()
-                    if now - last_sent >= 0.05:  # at most 20 updates per second
-                        last_sent = now
-                        await ws.send(json.dumps({"type": "bar", "bar": cur, "sent": int(now * 1000), "trade_ms": src_ms, "lag_ms": lag}))
-        except websockets.ConnectionClosed as e:
-            if ws.close_code is not None:
-                return
-            await ws.send(json.dumps({"type": "status", "msg": f"Bybit reconnecting: {e}"}))
-        except Exception as e:
-            await ws.send(json.dumps({"type": "status", "msg": f"Bybit reconnecting: {e}"}))
-        await asyncio.sleep(2)
-
 # ---------------- Clock + feed health ----------------
 CLOCK_OFFSET_MS = 0.0  # add to local time to get true time (this laptop runs about 3 s slow)
 
@@ -651,138 +447,6 @@ def health_report():
                   "lag_p95_ms": round(lags[int(len(lags) * 0.95)]) if lags else None}
     return {"clock_offset_ms": round(CLOCK_OFFSET_MS), "feeds": out}
 
-# ---------------- Deriv (free, no login) ----------------
-DERIV_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
-DERIV_GRAN = {"M1": 60, "M5": 300, "M15": 900, "M30": 1800, "H1": 3600, "H4": 14400, "D1": 86400}
-DERIV_GROUP = {"forex": "forex", "commodities": "commodity", "cryptocurrency": "crypto", "indices": "indices"}
-deriv_symbols_cache = []
-
-# Opening a Deriv connection costs about 1.5 s, more than the request itself, and Deriv returns at most 1,000 candles
-# per reply, so a deep chart needs about 10 requests. Reuse open connections (a small pool) instead of one per request:
-# a 10,000-candle gold chart went from about 30 s to under 10 s (2026-11-15).
-_deriv_pool, _deriv_pool_lock, _deriv_req_id = [], threading.Lock(), [0]
-
-def deriv_request(req):
-    from websockets.sync.client import connect
-    with _deriv_pool_lock:
-        c = _deriv_pool.pop() if _deriv_pool else None
-        _deriv_req_id[0] += 1; rid = _deriv_req_id[0]
-    for attempt in (1, 2):
-        try:
-            if c is None:
-                c = connect(DERIV_URL, open_timeout=10).__enter__()  # kept open for reuse (pool)
-            c.send(json.dumps({**req, "req_id": rid}))
-            while True:
-                r = json.loads(c.recv(timeout=20))
-                if r.get("req_id") in (rid, None):
-                    break
-            with _deriv_pool_lock:
-                if len(_deriv_pool) < 6:
-                    _deriv_pool.append(c); c = None
-            if c is not None:
-                c.close()
-            return r
-        except Exception:
-            try:
-                c and c.close()
-            except Exception:
-                pass
-            c = None
-            if attempt == 2:
-                raise
-
-def deriv_load_symbols():
-    global deriv_symbols_cache
-    try:
-        r = deriv_request({"active_symbols": "brief"})
-        out = []
-        for s in r.get("active_symbols", []):
-            g = DERIV_GROUP.get(s.get("market"))
-            if not g:
-                continue
-            pip = s.get("pip_size") or 0.01
-            digits = max(0, round(-__import__("math").log10(pip))) if pip < 1 else 0
-            out.append({"ticker": s["underlying_symbol"], "name": s.get("underlying_symbol_name", s["underlying_symbol"]) + " (Deriv)",
-                        "source": "deriv", "group": g, "digits": digits, "open": bool(s.get("exchange_is_open"))})
-        out.sort(key=lambda x: (["commodity", "forex", "indices", "crypto"].index(x["group"]), x["ticker"]))
-        deriv_symbols_cache = out
-        print(f"Deriv: {len(out)} symbols loaded", flush=True)
-        return True
-    except Exception as e:
-        print("Deriv symbols failed:", e, flush=True)
-        return False
-
-def deriv_symbols_loop():
-    """Background: retry the Deriv symbol list every 60 s until it loads."""
-    while not deriv_load_symbols():
-        time.sleep(60)
-
-def _deriv_bars(r):
-    if r.get("error"):
-        raise RuntimeError(r["error"].get("message"))
-    return [{"time": int(c["epoch"]), "open": float(c["open"]), "high": float(c["high"]), "low": float(c["low"]),
-             "close": float(c["close"]), "volume": 0.0} for c in r.get("candles") or []]
-
-def deriv_history(symbol, tf, limit=HISTORY, to_ms=None):
-    limit, g = int(limit), DERIV_GRAN[tf]
-    if limit <= 1000:
-        return _deriv_bars(deriv_request({"ticks_history": symbol, "style": "candles", "granularity": g, "count": limit,
-                                          "end": str(int(int(to_ms) / 1000)) if to_ms else "latest", "adjust_start_time": 1}))
-    # Deriv answers at most 1,000 candles per request. For a deep chart, ask for back-to-back time windows of 1,000
-    # candles in parallel (5 at a time) instead of one after another: 10,000 gold candles in ~3 s, not ~20 s (2026-11-15).
-    # Closed-market windows (weekends) come back empty; keep stepping back until enough candles or 4 empty batches.
-    from concurrent.futures import ThreadPoolExecutor
-    end = int(int(to_ms) / 1000) if to_ms else int(time.time())
-    end -= end % g
-    span, got, empty = 1000 * g, {}, 0
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        while len(got) < limit and empty < 4:
-            n = max(1, min(10, -(-(limit - len(got)) // 1000)))
-            wins = [(end - (k + 1) * span + g, end - k * span) for k in range(n)]
-            reqs = [{"ticks_history": symbol, "style": "candles", "granularity": g, "start": a, "end": b, "count": 1000} for a, b in wins]
-            before = len(got)
-            for bars in pool.map(lambda q: _deriv_bars(deriv_request(q)), reqs):
-                for x in bars:
-                    got[x["time"]] = x
-            empty = empty + 1 if len(got) == before else 0
-            end -= n * span
-    return [got[t] for t in sorted(got)][-limit:]
-
-async def stream_deriv(ws, symbol, tf):
-    try:
-        bars = await asyncio.to_thread(deriv_history, symbol, tf)
-    except Exception as e:
-        await ws.send(json.dumps({"type": "error", "msg": f"Deriv history failed: {e}"})); return
-    await ws.send(json.dumps({"type": "history", "bars": bars, "source": "deriv", "symbol": symbol, "tf": tf}))
-    span = TF_SEC[tf]
-    cur = dict(bars[-1]) if bars else None
-    while True:  # reconnects; waits while the market is closed
-        try:
-            async with websockets.connect(DERIV_URL, open_timeout=10) as feed:
-                await feed.send(json.dumps({"ticks": symbol, "subscribe": 1}))
-                async for msg in feed:
-                    m = json.loads(msg)
-                    if m.get("error"):
-                        await ws.send(json.dumps({"type": "status", "msg": f"Deriv: {m['error'].get('message')}"}))
-                        break
-                    t = m.get("tick")
-                    if not t:
-                        continue
-                    p, ts = float(t["quote"]), int(t["epoch"])
-                    lag = record_tick("deriv", symbol, ts * 1000)
-                    start = ts - ts % span
-                    if not cur or start > cur["time"]:
-                        cur = {"time": start, "open": p, "high": p, "low": p, "close": p, "volume": 0.0}
-                    else:
-                        cur["high"] = max(cur["high"], p); cur["low"] = min(cur["low"], p); cur["close"] = p
-                    await ws.send(json.dumps({"type": "bar", "bar": cur, "sent": int(time.time() * 1000), "lag_ms": lag}))
-        except websockets.ConnectionClosed:
-            if ws.state.name != "OPEN":
-                return  # the chart page closed
-        except Exception as e:
-            await ws.send(json.dumps({"type": "status", "msg": f"Deriv reconnecting: {e}"}))
-        await asyncio.sleep(60)
-
 # ---------------- WebSocket hub ----------------
 async def handler(ws):
     task = None
@@ -791,12 +455,15 @@ async def handler(ws):
             req = json.loads(msg)
             if task:
                 task.cancel()
-            src, sym, tf = req.get("source", "binance"), req.get("symbol", "XAUUSD"), req.get("tf", "M1")
+            src, sym, tf = req.get("source", "arm" if REMOTE_ON else "mt5"), req.get("symbol", "XAUUSD"), req.get("tf", "M1")
             if tf not in TF_SEC:
                 await ws.send(json.dumps({"type": "error", "msg": f"Unknown timeframe {tf}"}))
                 continue
-            fn = feeds.stream_fn(src) or {"mt5": stream_mt5, "deriv": stream_deriv, "arm": stream_arm, "bybit": stream_bybit}.get(src, stream_binance)
-            task = feedlog.start_stream(fn, ws, src if fn is not stream_binance else "binance", sym, tf)
+            if src not in ("mt5", "arm"):
+                await ws.send(json.dumps({"type": "error", "msg": f"Unknown source {src}. Only MT5 is supported."}))
+                continue
+            fn = stream_arm if src == "arm" else stream_mt5
+            task = feedlog.start_stream(fn, ws, src, sym, tf)
     except websockets.ConnectionClosed:
         pass
     finally:
@@ -804,59 +471,9 @@ async def handler(ws):
             task.cancel()
 
 def history_fn(src):
-    """Candle history function for a source id: a plugin's history(), else the built-in feeds (Binance default)."""
-    plug = feeds.get(src or "")
-    if plug:
-        return plug.history
-    return {"mt5": mt5_history, "deriv": deriv_history, "arm": arm_history, "bybit": bybit_history}.get(src, binance_history)
+    """Candle history function for a source id (MT5 only: local "mt5", else remote "arm")."""
+    return arm_history if src == "arm" else mt5_history
 
-def binance_history(symbol, tf, limit=HISTORY, to_ms=None):
-    """History for scroll-back. to_ms = newest bar open time wanted (epoch ms)."""
-    bsym, fut = bsym_of(symbol)
-    url = f"{BINANCE_FUT_REST if fut else BINANCE_SPOT_REST}?symbol={bsym}&interval={BINANCE_TF[tf]}&limit={min(int(limit), 1000)}"
-    if to_ms:
-        url += f"&endTime={int(to_ms)}"
-    rows = json.loads(urllib.request.urlopen(url, timeout=15).read())
-    return [{"time": k[0] // 1000, "open": float(k[1]), "high": float(k[2]), "low": float(k[3]),
-             "close": float(k[4]), "volume": float(k[5])} for k in rows]
-
-CRYPTO = [("BTCUSD", "Bitcoin"), ("ETHUSD", "Ethereum"), ("SOLUSD", "Solana"), ("BNBUSD", "BNB"),
-          ("XRPUSD", "XRP"), ("DOGEUSD", "Dogecoin"), ("ADAUSD", "Cardano"), ("LINKUSD", "Chainlink"),
-          ("PAXGUSD", "Gold token PAXG (thin trading, not gold spot)")]
-# Full Binance list (spot USDT + USD-M perpetuals incl. TradFi: gold, silver, oil, US stocks). Fetched in the background,
-# refreshed hourly; CRYPTO above is only the fallback when Binance cannot be reached at start.
-BINANCE_TRADFI_KEY = {"XAU": "XAUUSD", "XAG": "XAGUSD", "XPT": "XPTUSD", "XPD": "XPDUSD", "COPPER": "XCUUSD",
-                      "CL": "USOIL", "BZ": "UKOIL", "NATGAS": "XNGUSD"}
-binance_cache = {"list": [{"ticker": t, "name": n, "source": "binance", "group": "crypto"} for t, n in CRYPTO], "at": 0}
-
-def binance_load():
-    out = []
-    si = json.loads(urllib.request.urlopen("https://api.binance.com/api/v3/exchangeInfo?permissions=SPOT", timeout=20).read())
-    for s in si["symbols"]:
-        if s["status"] == "TRADING" and s["quoteAsset"] == "USDT" and s["baseAsset"].isalnum():
-            out.append({"ticker": s["baseAsset"] + "USD", "name": f"{s['baseAsset']} / Tether (Binance spot)", "source": "binance",
-                        "group": "metal" if s["baseAsset"] == "PAXG" else "crypto", "bkind": "spot", "base": s["baseAsset"]})
-    fi = json.loads(urllib.request.urlopen("https://fapi.binance.com/fapi/v1/exchangeInfo", timeout=20).read())
-    for s in fi["symbols"]:
-        if s["status"] != "TRADING" or s["quoteAsset"] != "USDT" or s["contractType"] not in ("PERPETUAL", "TRADIFI_PERPETUAL"):
-            continue
-        u, base = s.get("underlyingType"), s["baseAsset"]
-        grp = {"COMMODITY": "metal" if base in ("XAU", "XAG", "XPT", "XPD", "COPPER") else "energy", "EQUITY": "stock"}.get(u, "crypto")
-        out.append({"ticker": "BINF_" + s["symbol"], "name": f"{base} perpetual (Binance futures)", "source": "binance",
-                    "group": grp, "bkind": "perp", "base": base, "utype": u})
-    return out
-
-def binance_loop():
-    while True:
-        try:
-            lst = binance_load()
-            if lst:
-                binance_cache.update(list=lst, at=time.time())
-                print(f"Binance: {len(lst)} markets", flush=True)
-            time.sleep(3600)
-        except Exception as e:
-            print("Binance market list failed:", e, flush=True)
-            time.sleep(120)
 MT5_GROUPS = ("forex", "metal", "energ", "commod", "oil", "agri", "soft")  # path words we keep
 
 def mt5_watchdog():
@@ -925,13 +542,7 @@ def mt5_history(symbol, tf, limit=HISTORY, to_ms=None):
 # ---------------- Instrument map (TradeX: switch broker, stay on the same instrument) ----------------
 # One instrument = the same underlying market at several brokers. Only exact matches are joined:
 # gold tokens (PAXG, XAUT) are NOT gold spot, so they stay separate instruments.
-BROKERS = ([("arm", REMOTE_LABEL)] if REMOTE_ON else []) + [("bybit", "Bybit"), ("deriv", "Deriv")] + \
-          ([("mt5", LOCAL_LABEL)] if LOCAL_MT5 else []) + [("binance", "Binance")]
-BROKERS += [(pid, m.MANIFEST["name"]) for pid, m in feeds.enabled().items()]  # plugins on at start (switching needs a restart)
-SHORTS = {pid: m.MANIFEST.get("short", pid[:3].upper()) for pid, m in feeds.enabled().items()}
-DERIV_INDEX = {"OTC_NDX": "USTEC", "OTC_DJI": "US30", "OTC_SPC": "US500", "OTC_FTSE": "UK100", "OTC_GDAXI": "DE30",
-               "OTC_FCHI": "FR40", "OTC_N225": "JP225", "OTC_HSI": "HK50", "OTC_AS51": "AUS200", "OTC_SX5E": "STOXX50",
-               "OTC_AEX": "NETH25", "OTC_SSMI": "SWI20"}  # last two joined with remote MT5 names 2026-11-24
+BROKERS = ([("arm", REMOTE_LABEL)] if REMOTE_ON else []) + ([("mt5", LOCAL_LABEL)] if LOCAL_MT5 else [])
 def variant_rank(label):
     """Main market first: perpetual, USDC perpetual, spot, inverse, dated futures, then mark/index price."""
     for n, w in enumerate(("mark price", "index price")):
@@ -944,45 +555,10 @@ _instr_cache = {"n": -1, "data": None}
 def instrument_key(s):
     """(key, variant label) for a symbol, or (None, None) when it has no cross-broker meaning."""
     t, src = s["ticker"], s["source"]
-    if src in SHORTS:   # a plugin feed: its symbol list carries the cross-broker key
-        return feeds.instrument_key(t, src), None
     if src == "arm":
         return ARM_KEY_ALIAS.get(arm_raw(t), arm_raw(t)), None
-    if src == "deriv":
-        if t in DERIV_INDEX: return DERIV_INDEX[t], None
-        if t[:3] in ("frx", "cry"): return t[3:], None
-        return t, None
     if src == "mt5":
         return t, None
-    if src == "binance":
-        if not t.startswith("BINF_"):
-            return t, ("spot" if s.get("bkind") else None)
-        base, u = s.get("base") or t[5:-4], s.get("utype")
-        if u == "COMMODITY":
-            return BINANCE_TRADFI_KEY.get(base, base + "USD"), "perpetual"
-        if u == "EQUITY":
-            return base, "perpetual"
-        if base[:1].isdigit():            # 1000PEPE style contracts: a different unit, not the same price as spot
-            return None, None
-        return base + "USD", "perpetual"
-    if src == "bybit":
-        cat, sym, kind = bybit_parse(t)
-        if "-" in sym and kind != "trade":
-            return None, None  # mark/index of dated futures: too niche for the switch
-        # Label from the market itself, not the menu group (metals mix perps, futures and spot).
-        if cat == "spot": label = "spot"
-        elif "-" in sym: label = "futures " + sym.split("-")[-1]
-        elif cat == "inverse": label = "inverse" + (" futures " + sym[-3:] if sym[-3:-2].isalpha() and sym[-2:].isdigit() else "")
-        elif sym.endswith("PERP"): label = "USDC perpetual"
-        else: label = "perpetual"
-        if kind != "trade": label += " - " + kind + " price"
-        base = sym.split("-")[0]
-        for q in ("USDT", "USD", "PERP", "USDC"):
-            if base.endswith(q) and len(base) > len(q):
-                if q == "USDC":
-                    return None, None  # USDC-quoted duplicates; the USDT market is the main one
-                return base[: -len(q)] + "USD", label
-        return None, None
     return None, None
 
 # ---------------- Symbol Search categories (one source for the hub dialog and for agents) ----------------
@@ -992,7 +568,7 @@ METAL_PREFIX = ("XAU", "XAG", "XPT", "XPD", "XAL", "XNI", "XPB", "XZN", "XCU")
 FUND_RE = re.compile(r"\b(ETF|ETN|ETFs|Fund|Funds|iShares|SPDR|ProShares|Invesco|Vanguard|Direxion|GraniteShares|Daily Target|"
                      r"Global X|WisdomTree|VanEck|Schwab|KraneShares|Roundhill|YieldMax|Defiance|Tradr|Leverage Shares|T-Rex)\b", re.I)
 
-# Binance-only stock perpetuals have no description ("SPY perpetual"), so the ETFs among them are named here.
+# Stock CFDs often have no description, so well-known ETFs are named here.
 KNOWN_FUNDS = {"SPY", "QQQ", "IWM", "DIA", "GLD", "SLV", "TLT", "SMH", "SOXX", "SOXL", "SOXS", "TQQQ", "SQQQ", "TZA", "TMF", "TBT",
                "UVXY", "XBI", "XLE", "EWT", "EWZ", "EWJ", "EWY", "KORU", "URNM", "TSLL", "MSTU", "MUU", "SKUU", "SNXX", "AGPU"}
 
@@ -1006,7 +582,7 @@ def instrument_cat(i):
         return "forex"
     if g in ("index", "indices"):
         return "index"
-    if g in ("crypto", "bybit-perp", "bybit-spot", "bybit-metal") or g.startswith("bybit"):
+    if g == "crypto":
         return "crypto"
     if g in ("stock", "other"):
         return "fund" if FUND_RE.search(name) else "stock"
@@ -1042,7 +618,7 @@ def search_instruments(q="", cat="", broker="", offset=0, limit=50):
 def build_instruments():
     dead = arm_nodata_live()
     arm_ok = [x for x in arm_symbols_cache if arm_raw(x["ticker"]) not in dead]
-    syms = arm_ok + bybit_symbols_cache + deriv_symbols_cache + mt5_symbol_list()[0] + binance_cache["list"] + feeds.all_symbols()
+    syms = arm_ok + mt5_symbol_list()[0]
     if _instr_cache["n"] == (len(syms), len(dead)):
         return _instr_cache["data"]
     inst = {}
@@ -1067,7 +643,7 @@ def build_instruments():
         i["cat"] = instrument_cat(i)
     rank = {"commodity": 0, "crypto": 1, "forex": 2, "index": 3, "fund": 5, "stock": 6}
     out.sort(key=lambda i: (-len(i["brokers"]), rank.get(i["cat"], 4), i["key"]))
-    data = {"brokers": [{"id": b, "name": n, "short": SHORTS.get(b) or (REMOTE_SHORT if b == "arm" else None)} for b, n in BROKERS], "cats": [{"id": c, "name": n} for c, n in CATS], "instruments": out}
+    data = {"brokers": [{"id": b, "name": n, "short": REMOTE_SHORT if b == "arm" else None} for b, n in BROKERS], "cats": [{"id": c, "name": n} for c, n in CATS], "instruments": out}
     _instr_cache.update(n=(len(syms), len(dead)), data=data)
     return data
 
@@ -1084,13 +660,8 @@ def feed_status():
             data["arm"] = {"ok": True, "msg": f"{h.get('server')} {h.get('login')}"}
         except Exception as e:
             data["arm"] = {"ok": False, "msg": f"{REMOTE_LABEL} link down ({e.__class__.__name__}); it reconnects by itself"}
-    data.update({
-            "bybit": {"ok": bool(bybit_symbols_cache), "msg": f"{len(bybit_symbols_cache)} charts"},
-            "deriv": {"ok": bool(deriv_symbols_cache), "msg": f"{len(deriv_symbols_cache)} symbols"},
-            "binance": {"ok": bool(binance_cache["at"]), "msg": f"{len(binance_cache['list'])} markets (spot + futures)" if binance_cache["at"] else "loading market list"}})
     if LOCAL_MT5:
         data["mt5"] = {"ok": bool(mt5_ready), "msg": "connected" if mt5_ready else (mt5_fail.get("msg") or "not connected")}
-    data.update(feeds.status())
     for k, v in data.items():  # one log line per change of a status light
         logbus.state("feed." + k, "ok", v["ok"], "info" if v["ok"] else "error" if k == "arm" else "warn", ("up: " if v["ok"] else "DOWN: ") + v["msg"])
         logbus.problem("feed." + k, None if v["ok"] else v["msg"])
@@ -1116,7 +687,7 @@ class LabHandler(SimpleHTTPRequestHandler):
             self.send_response(404); self.end_headers(); return
         return super().do_HEAD()
 
-    """Static files plus GET /api/bars?symbol=&tf=&limit=&to=<ms>&source=binance|mt5 and GET /api/symbols."""
+    """Static files plus GET /api/bars?symbol=&tf=&limit=&to=<ms>&source=mt5|arm and GET /api/symbols."""
     def do_GET(self):
         from urllib.parse import urlparse, parse_qs
         if self.path.startswith("/api/layouts"):   # saved layouts + indicator templates (layouts_store.py)
@@ -1126,12 +697,8 @@ class LabHandler(SimpleHTTPRequestHandler):
                 return self._json(doc or {"error": "not found"}, 200 if doc else 404)
             return self._json(layouts_store.listing(), 200)
         if self.path.startswith("/api/symbols"):
-            crypto = binance_cache["list"]
             mt5_list, err = mt5_symbol_list()
-            return self._json({"symbols": arm_symbols_cache + bybit_symbols_cache + deriv_symbols_cache + mt5_list + crypto + feeds.all_symbols(), "mt5": err or "ok", "arm": arm_status["msg"],
-                               "deriv": len(deriv_symbols_cache), "bybit": len(bybit_symbols_cache), "ws_port": WS_PORT}, 200)
-        if self.path.startswith("/api/sources"):   # chart-source plugins (hub/feeds/): manifest + on/off + health
-            return self._json({"sources": feeds.manifests()}, 200)
+            return self._json({"symbols": arm_symbols_cache + mt5_list, "mt5": err or "ok", "arm": arm_status["msg"], "ws_port": WS_PORT}, 200)
         if PRIV and getattr(PRIV, "handle_get", None) and PRIV.handle_get(self):   # personal routes (private/)
             return
         if self.path.startswith("/api/restart"):
@@ -1159,7 +726,7 @@ class LabHandler(SimpleHTTPRequestHandler):
             import orderflow_api
             q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
             try:
-                src = q.get("feed") or "binance"
+                src = q.get("feed") or ("arm" if REMOTE_ON else "mt5")
                 hist = history_fn(src)
                 now = int(time.time())
                 rows, info = orderflow_api.delta(q.get("symbol", REMOTE_PREFIX + "XAUUSD"), q.get("tf", "M5"), int(q.get("from", now - 86400)),
@@ -1173,7 +740,7 @@ class LabHandler(SimpleHTTPRequestHandler):
             import orderflow_api
             q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
             try:
-                src = q.get("feed") or "binance"
+                src = q.get("feed") or ("arm" if REMOTE_ON else "mt5")
                 hist = history_fn(src)
                 now = int(time.time()); tf = q.get("tf", "M5"); sym = q.get("symbol", REMOTE_PREFIX + "XAUUSD")
                 a, b = int(q.get("from", now - 3 * 3600)), int(q.get("to", now))
@@ -1191,7 +758,7 @@ class LabHandler(SimpleHTTPRequestHandler):
             import orderflow_api
             q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
             try:
-                src = q.get("feed") or "binance"
+                src = q.get("feed") or ("arm" if REMOTE_ON else "mt5")
                 hist = history_fn(src)
                 now = int(time.time())
                 sess, info = orderflow_api.profile(q.get("symbol", REMOTE_PREFIX + "XAUUSD"), q.get("tf", "M5"), int(q.get("from", now - 86400)),
@@ -1343,10 +910,6 @@ async def main():
         if REMOTE_TUNNEL:
             threading.Thread(target=arm_tunnel_loop, daemon=True).start()
     print(f"Clock offset vs time.windows.com: {measure_clock_offset():+.0f} ms (corrected in lag numbers)", flush=True)
-    threading.Thread(target=deriv_symbols_loop, daemon=True).start()
-    threading.Thread(target=bybit_symbols_loop, daemon=True).start()
-    threading.Thread(target=binance_loop, daemon=True).start()
-    threading.Thread(target=feeds.symbols_loop, daemon=True).start()   # chart-source plugins
     feedlog.start(FEED_HEALTH, ARM_PORT if REMOTE_ON else None, feed_status)
     if PRIV and hasattr(PRIV, "start"):
         PRIV.start(globals())
