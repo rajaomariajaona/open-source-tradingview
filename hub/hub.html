@@ -172,8 +172,6 @@
   <span id="ticker"></span><span class="sep"></span>
   <div class="seg" id="tfs"></div><span class="sep"></span>
   <select id="layout" title="Chart layout (Vela)"><option value="">1 chart</option><option value="2h">2 side by side</option><option value="2v">2 stacked</option><option value="4">4 charts</option><option value="8">8 charts</option></select>
-  <span class="sep"></span>
-  <div class="seg" id="engines" title="Chart engine"></div>
 </div>
 <div id="stage"><iframe id="frame" title="chart"></iframe><div id="cover" hidden><div id="coverText"></div></div></div>
 <aside id="dock" hidden></aside>
@@ -187,17 +185,17 @@
 </div>
 <script src="pine_convert.js"></script><script src="pine_style.js"></script><script src="ind_core.js"></script><script src="pine_library.js"></script><script src="ind_dialog.js"></script><script src="pine_editor.js"></script>
 <script>
-// TradeX: one shell over every broker and every chart engine.
-// Broker switch keeps the instrument (gold stays gold); engine switch keeps instrument, broker and timeframe.
-const ENGINES = [["vela", "Vela"], ["lightweight", "Lightweight"], ["klinechart", "KLineChart"]];
+// TradeX: one shell over every broker, with the Vela chart engine.
+// Broker switch keeps the instrument (gold stays gold) and the timeframe.
 const TFS = [["M1", "1m"], ["M5", "5m"], ["M15", "15m"], ["M30", "30m"], ["H1", "1H"], ["H4", "4H"], ["D1", "D"]];
 const SHORT = { arm: "RMT", bybit: "BYB", deriv: "DER", mt5: "MT5", binance: "BIN" };
 // The server may send a short name per broker (remote MT5 setting, plugin sources); else the table above.
 const shortOf = (b) => ((DATA && DATA.brokers || []).find((x) => x.id === b) || {}).short || SHORT[b] || b.slice(0, 3).toUpperCase();
 const $ = (id) => document.getElementById(id);
 let DATA = { brokers: [], instruments: [] }, BY_TICKER = new Map(), status = {};
-let st = { engine: "vela", key: "XAUUSD", broker: "", ticker: "", tf: "M1" };   // first visit: gold on the first feed that has it (remote MT5, else Deriv)
+let st = { key: "XAUUSD", broker: "", ticker: "", tf: "M1" };   // first visit: gold on the first feed that has it (remote MT5, else Deriv)
 try { Object.assign(st, JSON.parse(localStorage.getItem("chartHub") || "{}")); } catch (_) {}
+delete st.engine;   // old saves may name a removed engine
 const save = () => { try { localStorage.setItem("chartHub", JSON.stringify(st)); } catch (_) {} };
 const inst = (k) => DATA.instruments.find((i) => i.key === k);
 
@@ -208,7 +206,6 @@ async function init() {
     const g = inst("XAUUSD"), b = g && (g.brokers.arm ? "arm" : g.brokers.deriv ? "deriv" : Object.keys(g.brokers)[0]);
     Object.assign(st, b ? { key: "XAUUSD", broker: b, ticker: g.brokers[b][0].ticker } : { key: "XAUUSD", broker: "deriv", ticker: "frxXAUUSD" });
   }
-  ENGINES.forEach(([id, n]) => $("engines").appendChild(btn(n, () => { st.engine = id; save(); paint(); loadEngine(); }, id)));
   TFS.forEach(([id, n]) => $("tfs").appendChild(btn(n, () => { st.tf = id; push(); }, id)));
   DATA.brokers.forEach((b) => { const x = btn("", () => chooseBroker(b.id), b.id); x.innerHTML = `<span class="dot"></span>${b.name}`; $("brokers").appendChild(x); });
   $("restart").onclick = restartChart;
@@ -243,7 +240,7 @@ function loadEngine() {
   cover(st.ticker);
   $("layout").value = "";  // a freshly loaded engine starts with one chart
   reapply = true; liveIds = {};
-  $("frame").src = `${st.engine}.html?symbol=${encodeURIComponent(st.ticker)}&tf=${st.tf}&embed=1`;
+  $("frame").src = `vela.html?symbol=${encodeURIComponent(st.ticker)}&tf=${st.tf}&embed=1`;
 }
 // Switch inside the running engine (Vela keeps its indicators and drawings).
 function push() {
@@ -269,8 +266,6 @@ function chooseBroker(b) {
 function paint() {
   const i = inst(st.key);
   $("symKey").textContent = i ? i.key : st.ticker; $("symName").textContent = i ? i.name : "";
-  $("engines").querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.id === st.engine));
-  $("layout").disabled = st.engine !== "vela"; if (st.engine !== "vela") $("layout").value = "";
   $("tfs").querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.id === st.tf));
   $("brokers").querySelectorAll("button").forEach((b) => {
     const has = !!(i && i.brokers[b.dataset.id]), s = status[b.dataset.id];

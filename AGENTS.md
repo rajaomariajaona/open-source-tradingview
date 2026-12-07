@@ -112,8 +112,8 @@ rail). If you see "another program holds the SSH link ports", another ssh proces
 Stop it.
 
 ## Developing
-- Main files: `hub/server.py` (feeds, instrument map, HTTP and WebSocket), `hub/hub.html` (the shell), `hub/vela.html`,
-  `hub/lightweight.html`, `hub/klinechart.html` (engines), `hub/ind_*.js`, `hub/pine_*.js` (indicators and Pine).
+- Main files: `hub/server.py` (feeds, instrument map, HTTP and WebSocket), `hub/hub.html` (the shell), `hub/vela.html`
+  (the only chart engine), `hub/ind_*.js`, `hub/pine_*.js` (indicators and Pine).
 - New chart source: add ONE plugin file `hub/feeds/<id>.py` (contract at the top of `hub/feeds/__init__.py`:
   `MANIFEST`, `symbols()`, `history()`, `selftest()`, optional `stream()`; see `okx.py`). Prefix its tickers
   (`OKX_`, `CB_` ...) so they are unique. Nothing in `server.py` needs to change. On/off: `data/sources.json`

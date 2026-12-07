@@ -16,9 +16,8 @@ if (LabEmbedded) {
   document.documentElement.classList.add("embed");
   const st = document.createElement("style");
   st.textContent = [
-    "html.embed #top { display: none !important }",                 // Vela / KLineChart title bars
+    "html.embed #top { display: none !important }",                 // Vela title bar
     "html.embed #top + #chart { top: 0 !important; bottom: 0 !important }",
-    "html.embed #title, html.embed #sym, html.embed #tfs, html.embed #tfs + .sep, html.embed #auto { display: none !important }", // Lightweight: shell owns these
     "html.embed body { background: var(--bg) !important; color: var(--text) !important; font-family: var(--font) !important }",
     "html.embed #bar { background: var(--panel) !important; border-bottom: 1px solid var(--line) !important; padding: 4px 8px !important }",
     "html.embed #bar button, html.embed #bar select { background: var(--bg) !important; color: var(--text) !important; border: 1px solid var(--line) !important; border-radius: 3px }",
@@ -127,7 +126,7 @@ window.addEventListener("message", (e) => {
   if (e.data.cmd === "layout" && labChart.setLayout) labChart.setLayout(e.data.layout);
   if (e.data.cmd === "pine:add") {
     const reply = (r) => window.parent.postMessage({ evt: "pine", key: e.data.key, ...r }, location.origin);
-    if (!labChart.addPine) reply({ ok: false, error: "Pine indicators run on Vela for now (the other engines get them in step 4)." });
+    if (!labChart.addPine) reply({ ok: false, error: "This chart cannot run Pine indicators." });
     else labChart.addPine(e.data.source, e.data.inputs, e.data.props).then(reply);
   }
   if (e.data.cmd === "pine:remove" && labChart.removePine) labChart.removePine(e.data.id);

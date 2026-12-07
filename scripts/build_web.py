@@ -18,7 +18,7 @@ WEB = os.path.join(HUB, "web")
 DATA = os.path.join(WEB, "data")
 OUT = os.path.join(ROOT, "web_dist")
 WEB_FEEDS = {"binance", "bybit", "deriv", "coinbase", "kraken", "okx"}
-PAGES = ("hub.html", "vela.html", "lightweight.html", "klinechart.html", "index.html")
+PAGES = ("hub.html", "vela.html", "index.html")
 # Desktop-only scripts left out of the web copy (they need the server: order flow, backend log terminal).
 DESKTOP_ONLY = re.compile(r'<script src="(log_panel)\.js"></script>\n?')   # order flow runs in the browser (web/orderflow_web.js)
 STATIC = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:html|js|css|png|svg|ico|woff|woff2)$")
