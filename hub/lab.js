@@ -18,6 +18,7 @@ if (LabEmbedded) {
   st.textContent = [
     "html.embed #top { display: none !important }",                 // Vela title bar
     "html.embed #top + #chart { top: 0 !important; bottom: 0 !important }",
+    "html.embed #auto { display: none !important }",                // shell owns this
     "html.embed body { background: var(--bg) !important; color: var(--text) !important; font-family: var(--font) !important }",
     "html.embed #bar { background: var(--panel) !important; border-bottom: 1px solid var(--line) !important; padding: 4px 8px !important }",
     "html.embed #bar button, html.embed #bar select { background: var(--bg) !important; color: var(--text) !important; border: 1px solid var(--line) !important; border-radius: 3px }",
